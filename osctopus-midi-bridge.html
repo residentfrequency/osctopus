@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MIDI Bridge — Send your MIDI to the hub</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #111; color: #ccc; font-family: monospace; padding: 20px; max-width: 700px; margin: 0 auto; }
+  h1 { color: #c8a; font-size: 18px; margin-bottom: 4px; }
+  .subtitle { color: #555; font-size: 12px; margin-bottom: 16px; }
+  #conn { font-size: 11px; padding: 3px 8px; border-radius: 3px; display: inline-block; margin-bottom: 12px; }
+  #conn.ok { background: #1a2e1a; color: #6f6; }
+  #conn.fail { background: #2e1a1a; color: #f66; }
+  #midi-status { font-size: 11px; padding: 3px 8px; border-radius: 3px; display: inline-block; margin-bottom: 12px; }
+  .step { margin: 16px 0; padding: 12px; background: #1a1a1a; border-radius: 6px; border: 1px solid #333; }
+  .step h2 { color: #888; font-size: 13px; margin-bottom: 8px; }
+  .step p { font-size: 12px; color: #666; margin-bottom: 8px; line-height: 1.5; }
+  select { background: #222; color: #ccc; border: 1px solid #555; padding: 6px 10px;
+    border-radius: 3px; font-family: monospace; font-size: 12px; width: 100%; }
+  .cc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 6px; margin-top: 8px; }
+  .cc-row { display: flex; align-items: center; gap: 6px; padding: 4px 8px; background: #181818; border-radius: 3px; }
+  .cc-row.active { background: #1a2a1a; border: 1px solid #343; }
+  .cc-num { color: #c8a; width: 50px; font-size: 11px; }
+  .cc-bar { flex: 1; height: 10px; background: #222; border-radius: 2px; overflow: hidden; }
+  .cc-fill { height: 100%; background: #a6a; border-radius: 2px; transition: width 60ms; }
+  .cc-val { width: 30px; text-align: right; font-size: 10px; color: #888; }
+  .cc-name { width: 100px; }
+  .cc-name input { background: #222; color: #ccc; border: 1px solid #444; padding: 2px 4px;
+    border-radius: 2px; font-family: monospace; font-size: 10px; width: 100%; }
+  .cc-share { width: 20px; text-align: center; }
+  .cc-share input[type=checkbox] { accent-color: #a6a; }
+  .hint { color: #555; font-size: 10px; margin-top: 4px; }
+  .error { color: #f66; font-size: 12px; padding: 8px; background: #2a1111; border-radius: 4px; margin: 12px 0; }
+</style>
+</head><body>
+<h1>MIDI Bridge</h1>
+<div class="subtitle">Send your MIDI controller's faders and knobs to the signal hub.</div>
+<div id="conn" class="fail">hub: not connected</div>
+<div id="midi-status" style="background:#1a1a2e;color:#88f">midi: checking...</div>
+
+<div class="step">
+  <h2>1. Pick your MIDI device</h2>
+  <p>If you don't see your device, make sure it's plugged in and refresh.</p>
+  <select id="device-select"><option value="">— waiting for MIDI —</option></select>
+</div>
+
+<div class="step">
+  <h2>2. Move a fader or knob</h2>
+  <p>Active controls appear below. Check the box to share them on the hub. Give them a name so others know what they are.</p>
+  <div id="cc-grid" class="cc-grid"></div>
+  <div class="hint">Only checked signals are sent to the hub.</div>
+</div>
+
+<div id="error-box"></div>
+
+<script>
+// ── Config ───────────────────────────────────────────────────────────────────
+const HUB_WS = 'ws://' + location.hostname + ':' + (location.port || '8765');
+
+// ── State ────────────────────────────────────────────────────────────────────
+let ws = null;
+let midiAccess = null;
+let activeInput = null;
+const ccState = {};    // { ccNum: { value, name, shared } }
+
+// ── WebSocket to hub ─────────────────────────────────────────────────────────
+function connectHub() {
+  ws = new WebSocket(HUB_WS);
+  ws.onopen = () => {
+    document.getElementById('conn').className = 'ok';
+    document.getElementById('conn').textContent = 'hub: connected (' + location.hostname + ')';
+  };
+  ws.onclose = () => {
+    document.getElementById('conn').className = 'fail';
+    document.getElementById('conn').textContent = 'hub: disconnected — retrying...';
+    setTimeout(connectHub, 1000);
+  };
+  ws.onerror = () => {};
+}
+
+function sendToHub(name, value) {
+  if (ws && ws.readyState === 1) {
+    ws.send(JSON.stringify({ type: 'signal', name, value }));
+  }
+}
+
+// ── MIDI ─────────────────────────────────────────────────────────────────────
+async function initMIDI() {
+  const statusEl = document.getElementById('midi-status');
+  if (!navigator.requestMIDIAccess) {
+    statusEl.textContent = 'midi: not supported in this browser';
+    statusEl.style.background = '#2e1a1a';
+    statusEl.style.color = '#f66';
+    document.getElementById('error-box').innerHTML =
+      '<div class="error">Web MIDI API not available. Try Chrome or Edge. ' +
+      'Firefox does not support Web MIDI. Safari requires a flag.</div>';
+    return;
+  }
+  try {
+    midiAccess = await navigator.requestMIDIAccess();
+    statusEl.textContent = 'midi: access granted';
+    statusEl.style.background = '#1a2e1a';
+    statusEl.style.color = '#6f6';
+    populateDevices();
+    midiAccess.onstatechange = populateDevices;
+  } catch(e) {
+    statusEl.textContent = 'midi: access denied';
+    statusEl.style.background = '#2e1a1a';
+    statusEl.style.color = '#f66';
+    document.getElementById('error-box').innerHTML =
+      '<div class="error">MIDI access denied. Your browser may require HTTPS ' +
+      'for Web MIDI (most do, except on localhost). If the hub is on your ' +
+      'local network without HTTPS, try opening this page via localhost instead.</div>';
+  }
+}
+
+function populateDevices() {
+  const sel = document.getElementById('device-select');
+  sel.innerHTML = '<option value="">— select a device —</option>';
+  for (const [id, input] of midiAccess.inputs) {
+    const opt = document.createElement('option');
+    opt.value = id;
+    opt.textContent = input.name + (input.manufacturer ? ' (' + input.manufacturer + ')' : '');
+    sel.appendChild(opt);
+  }
+  if (midiAccess.inputs.size === 0) {
+    sel.innerHTML = '<option value="">— no MIDI devices found —</option>';
+  }
+}
+
+document.getElementById('device-select').addEventListener('change', function() {
+  // Disconnect previous
+  if (activeInput) {
+    activeInput.onmidimessage = null;
+    activeInput = null;
+  }
+  // Connect new
+  if (this.value) {
+    activeInput = midiAccess.inputs.get(this.value);
+    activeInput.onmidimessage = onMIDI;
+  }
+});
+
+function onMIDI(e) {
+  const [status, cc, value] = e.data;
+  // Only handle Control Change (0xB0-0xBF)
+  if ((status & 0xF0) !== 0xB0) return;
+
+  const normalized = value / 127;  // normalize to 0-1
+
+  if (!ccState[cc]) {
+    ccState[cc] = { value: normalized, name: 'cc-' + cc, shared: false };
+  } else {
+    ccState[cc].value = normalized;
+  }
+
+  // If shared, send to hub
+  if (ccState[cc].shared) {
+    sendToHub(ccState[cc].name, normalized);
+  }
+
+  renderCCs();
+}
+
+// ── UI ───────────────────────────────────────────────────────────────────────
+function renderCCs() {
+  const grid = document.getElementById('cc-grid');
+  const ccs = Object.keys(ccState).map(Number).sort((a, b) => a - b);
+  if (ccs.length === 0) {
+    grid.innerHTML = '<div class="hint">No CC messages received yet. Move a fader or knob.</div>';
+    return;
+  }
+  grid.innerHTML = ccs.map(cc => {
+    const s = ccState[cc];
+    const pct = (s.value * 100).toFixed(0);
+    return '<div class="cc-row' + (s.shared ? ' active' : '') + '">' +
+      '<span class="cc-num">CC ' + cc + '</span>' +
+      '<div class="cc-bar"><div class="cc-fill" style="width:' + pct + '%"></div></div>' +
+      '<span class="cc-val">' + s.value.toFixed(2) + '</span>' +
+      '<span class="cc-name"><input value="' + s.name + '" ' +
+        'onchange="renameCc(' + cc + ', this.value)" ' +
+        'placeholder="name"></span>' +
+      '<span class="cc-share"><input type="checkbox" ' +
+        (s.shared ? 'checked' : '') +
+        ' onchange="toggleShare(' + cc + ', this.checked)" title="Share on hub"></span>' +
+      '</div>';
+  }).join('');
+}
+
+function toggleShare(cc, shared) {
+  if (ccState[cc]) {
+    ccState[cc].shared = shared;
+    if (shared) {
+      sendToHub(ccState[cc].name, ccState[cc].value);
+    }
+    renderCCs();
+  }
+}
+
+function renameCc(cc, name) {
+  if (ccState[cc]) {
+    ccState[cc].name = name || ('cc-' + cc);
+  }
+}
+
+// ── Init ─────────────────────────────────────────────────────────────────────
+connectHub();
+initMIDI();
+</script>
+</body></html>
+

@@ -1,0 +1,12 @@
+{
+  "name": "osctopus",
+  "private": true,
+  "version": "0.0.0",
+  "main": "osctopus-reference-hub.js",
+  "scripts": {
+    "start": "node osctopus-reference-hub.js"
+  },
+  "dependencies": {
+    "ws": "8.20.0"
+  }
+}
